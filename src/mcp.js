@@ -22,6 +22,8 @@ export class McpServer {
     this.idToKeys = new Map(); // json-rpc id -> Set<reqKey>
     this.dynamicToolsProvider = null; // async () => ToolDef[] (placed first / prioritized in tools/list)
     this.dynamicToolHandler = null;   // async (name, args, ctx) => result | undefined
+    this.dynamicToolsTimeoutMs = 3000;
+    this._dynamicToolsCache = [];
   }
 
   tool(name, { description, input = {}, required = [], annotations }, handler) {
@@ -76,9 +78,26 @@ export class McpServer {
         case 'logging/setLevel': return reply({});
         case 'tools/list': {
           const baseTools = [...this.tools.values()].map((t) => t.def);
-          let dynTools = [];
+          let dynTools = this._dynamicToolsCache;
           if (typeof this.dynamicToolsProvider === 'function') {
-            try { dynTools = (await this.dynamicToolsProvider()) || []; } catch (e) { log('dynamicToolsProvider', e.message); }
+            let timer = null;
+            try {
+              const fresh = await Promise.race([
+                this.dynamicToolsProvider(),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`dynamicToolsProvider timeout after ${this.dynamicToolsTimeoutMs}ms`)), this.dynamicToolsTimeoutMs);
+                  if (typeof timer.unref === 'function') timer.unref();
+                }),
+              ]);
+              if (Array.isArray(fresh)) {
+                dynTools = fresh;
+                this._dynamicToolsCache = fresh;
+              }
+            } catch (e) {
+              log('dynamicToolsProvider', e.message);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
           }
           const dynNames = new Set(dynTools.map((d) => d.name));
           const merged = [...dynTools, ...baseTools.filter((b) => !dynNames.has(b.name))];
