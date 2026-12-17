@@ -8,6 +8,7 @@ import { buildConfig } from '../src/config.js';
 import { createServer } from '../src/server.js';
 import { log, sleep } from '../src/util.js';
 import { copyToClipboard } from '../src/clipboard.js';
+import { RecoveryManager, spawnSelfRestart } from '../src/recovery.js';
 import readline from 'node:readline';
 
 const argv = process.argv.slice(2);
@@ -55,8 +56,36 @@ const killOtherNgrok = () => (process.platform === 'win32' ? spawnSync('taskkill
 
 /** The live tunnel: { child, base } while up, null while down. */
 let tunnel = null;
-let connecting = false, retryTimer = null, healthTimer = null;
-const HEALTH_FAILS_BEFORE_RESTART = 2;
+let connecting = false;
+
+const recovery = new RecoveryManager({
+  enabled: cfg.recovery?.enabled ?? true,
+  autoRestart: cfg.recovery?.autoRestart ?? true,
+  restartAfterMs: (cfg.recovery?.restartAfterMinutes || 5) * 60 * 1000,
+  checkIntervalMs: (cfg.recovery?.checkIntervalSec || cfg.ngrokHealthSec || 20) * 1000,
+  probe: async () => {
+    if (!tunnel) return false;
+    return probeTunnel(tunnel.base);
+  },
+  reconnect: async () => {
+    if (tunnel) {
+      const { child } = tunnel;
+      tunnel = null;
+      try { child.kill(); } catch { /* */ }
+      srv.setBase('');
+    }
+    return keepNgrokUp();
+  },
+  onRestart: (_reason, count) => {
+    spawnSelfRestart(count, {
+      cleanup: () => {
+        try { tunnel?.child.kill(); } catch { /* */ }
+        srv.cleanup();
+      },
+    });
+  },
+});
+srv.recoveryStatus = () => recovery.status();
 
 /** Start one ngrok attempt. Resolves {url} when the tunnel is up, or {err} with ngrok's own output. */
 function runNgrok(bin, domainFlag) {
@@ -93,8 +122,8 @@ async function startNgrok() {
     if (r.url) {
       const base = r.url.replace(/\/$/, ''); srv.setBase(base); log(`ngrok tunnel ${base} -> 127.0.0.1:${cfg.httpPort}`); log(`MCP URL for remote clients (default agent):  ${base}/mcp/${cfg.authToken}`);
       tunnel = { child: r.child, base };
+      recovery.markHealthy();
       r.child.once('exit', (code) => { if (tunnel?.child === r.child) onTunnelLost(`ngrok process exited (${code})`); });
-      startHealthWatch(tunnel);
       return 'up';
     }
     const e = ngrokError(r.out); log(`ngrok attempt failed: ${e || r.err}`);
@@ -111,55 +140,34 @@ async function startNgrok() {
 async function probeTunnel(base) {
   try {
     const res = await fetch(`${base}/health`, { headers: { 'ngrok-skip-browser-warning': '1' }, signal: AbortSignal.timeout(10000) });
-    await res.body?.cancel();
-    return res.headers.get('ngrok-error-code') !== 'ERR_NGROK_3200'; // 3200 = "tunnel offline" from ngrok's edge
+    if (res.headers.get('ngrok-error-code') === 'ERR_NGROK_3200') { await res.body?.cancel(); return false; }
+    if (!res.ok) { await res.body?.cancel(); return false; }
+    const data = await res.json().catch(() => null);
+    return Boolean(data && data.ok === true);
   } catch { return false; }
 }
 
-/** Watchdog: probes the live tunnel every NGROK_HEALTH_INTERVAL_SECONDS; after consecutive failures it tears the tunnel down and reconnects. */
-function startHealthWatch(me) {
-  clearTimeout(healthTimer);
-  let failures = 0;
-  const tick = async () => {
-    if (tunnel !== me) return; // superseded by a newer tunnel, or already lost
-    if (await probeTunnel(me.base)) failures = 0;
-    else {
-      failures++; log(`tunnel health check failed (${failures}/${HEALTH_FAILS_BEFORE_RESTART})`);
-      if (failures >= HEALTH_FAILS_BEFORE_RESTART) return onTunnelLost('health check failed');
-    }
-    if (tunnel === me) healthTimer = setTimeout(tick, cfg.ngrokHealthSec * 1000);
-  };
-  healthTimer = setTimeout(tick, cfg.ngrokHealthSec * 1000);
-}
-
-/** Single place that handles a dead tunnel: stop the old process, unpublish the URL, reconnect. */
 function onTunnelLost(reason) {
   if (!tunnel) return;
-  log(`ngrok tunnel lost (${reason}) — reconnecting, will keep retrying until the network is back`);
+  log(`ngrok tunnel lost (${reason}) — scheduling recovery`);
   const { child } = tunnel; tunnel = null;
-  clearTimeout(healthTimer);
   try { child.kill(); } catch { /* already gone */ }
   srv.setBase('');
-  keepNgrokUp();
+  recovery.markDown(reason);
+  recovery.tick().catch(() => {});
 }
 
-/** Keeps the tunnel alive: retries transient failures with a growing delay (10 s → 60 s cap). */
-async function keepNgrokUp(backoffMs = 0) {
-  if (tunnel || connecting) return;
-  clearTimeout(retryTimer);
+async function keepNgrokUp() {
+  if (tunnel) return 'up';
+  if (connecting) return 'retry';
   connecting = true;
-  let result;
-  try { result = await startNgrok(); } finally { connecting = false; }
-  if (result === 'retry') {
-    const next = Math.min(60000, Math.max(10000, backoffMs * 2));
-    log(`ngrok not up — retrying in ${Math.round(next / 1000)}s`);
-    retryTimer = setTimeout(() => keepNgrokUp(next), next);
-  }
+  try { return await startNgrok(); }
+  finally { connecting = false; }
 }
 
-process.on('exit', () => { try { tunnel?.child.kill(); } catch { /* */ } });
-process.on('SIGINT', () => { srv.cleanup(); process.exit(0); });
-process.on('SIGTERM', () => { srv.cleanup(); process.exit(0); });
+process.on('exit', () => { recovery.stop(); try { tunnel?.child.kill(); } catch { /* */ } });
+process.on('SIGINT', () => { recovery.stop(); srv.cleanup(); process.exit(0); });
+process.on('SIGTERM', () => { recovery.stop(); srv.cleanup(); process.exit(0); });
 process.on('uncaughtException', (e) => log('uncaught', e.stack || e.message));
 process.on('unhandledRejection', (e) => log('unhandled', e?.stack || e));
 
@@ -171,7 +179,11 @@ if (argv.includes('--install-ngrok')) { // used by `npm install` (postinstall) a
 if (cfg.http) {
   await srv.serveHttp({ port: cfg.httpPort, host: cfg.httpHost });
   log(`Local MCP URL: http://${cfg.httpHost}:${cfg.httpPort}/mcp/${cfg.authToken}`);
-  if (cfg.ngrok) await keepNgrokUp();
+  if (cfg.ngrok) {
+    const res = await keepNgrokUp();
+    if (res !== 'up') recovery.markDown(`initial tunnel ${res}`);
+    recovery.start();
+  }
   console.log(`
 === MCP agents (live, saved in ${cfg.stateDir}/agents.json) ===
 ${srv.describeAgents()}

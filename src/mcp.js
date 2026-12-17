@@ -18,7 +18,10 @@ export class McpServer {
     this.resources = new Map();
     this.prompts = new Map();
     this.resultDecorators = [];
-    this.inflight = new Map();
+    this.inflight = new Map(); // reqKey -> AbortController
+    this.idToKeys = new Map(); // json-rpc id -> Set<reqKey>
+    this.dynamicToolsProvider = null; // async () => ToolDef[] (placed first / prioritized in tools/list)
+    this.dynamicToolHandler = null;   // async (name, args, ctx) => result | undefined
   }
 
   tool(name, { description, input = {}, required = [], annotations }, handler) {
@@ -64,15 +67,35 @@ export class McpServer {
           });
         }
         case 'notifications/initialized': case 'initialized': return null;
-        case 'notifications/cancelled': { this.inflight.get(params.requestId)?.abort(); return null; }
+        case 'notifications/cancelled': {
+          const keys = this.idToKeys.get(params.requestId);
+          if (keys) { for (const k of keys) this.inflight.get(k)?.abort(); }
+          return null;
+        }
         case 'ping': return reply({});
         case 'logging/setLevel': return reply({});
-        case 'tools/list': return reply({ tools: [...this.tools.values()].map((t) => t.def) });
+        case 'tools/list': {
+          const baseTools = [...this.tools.values()].map((t) => t.def);
+          let dynTools = [];
+          if (typeof this.dynamicToolsProvider === 'function') {
+            try { dynTools = (await this.dynamicToolsProvider()) || []; } catch (e) { log('dynamicToolsProvider', e.message); }
+          }
+          const dynNames = new Set(dynTools.map((d) => d.name));
+          const merged = [...dynTools, ...baseTools.filter((b) => !dynNames.has(b.name))];
+          return reply({ tools: merged });
+        }
         case 'tools/call': {
           const t = this.tools.get(params.name);
-          if (!t) return reply(this._normalize({ text: `Unknown tool: ${params.name}`, isError: true }));
+          const hasDynamic = !t && typeof this.dynamicToolHandler === 'function';
+          if (!t && !hasDynamic) return reply(this._normalize({ text: `Unknown tool: ${params.name}`, isError: true }));
           const ctrl = new AbortController();
-          this.inflight.set(id, ctrl);
+          const reqKey = send?._reqKey || crypto.randomUUID();
+          this.inflight.set(reqKey, ctrl);
+          if (isRequest) {
+            let ks = this.idToKeys.get(id);
+            if (!ks) { ks = new Set(); this.idToKeys.set(id, ks); }
+            ks.add(reqKey);
+          }
           const token = params._meta?.progressToken;
           let n = 0;
           const ctx = {
@@ -84,9 +107,24 @@ export class McpServer {
             log: (data, level = 'info') => send?.({ jsonrpc: '2.0', method: 'notifications/message', params: { level, logger: 'whatsapp-workspace-mcp', data } }),
           };
           let result;
-          try { result = this._normalize(await t.handler(params.arguments || {}, ctx)); }
+          try {
+            if (t) {
+              result = this._normalize(await t.handler(params.arguments || {}, ctx));
+            } else {
+              const dynRes = await this.dynamicToolHandler(params.name, params.arguments || {}, ctx);
+              result = dynRes === undefined
+                ? this._normalize({ text: `Unknown tool: ${params.name}`, isError: true })
+                : this._normalize(dynRes);
+            }
+          }
           catch (e) { result = this._normalize({ text: `Error: ${e.message}`, isError: true }); }
-          finally { this.inflight.delete(id); }
+          finally {
+            this.inflight.delete(reqKey);
+            if (isRequest) {
+              const ks = this.idToKeys.get(id);
+              if (ks) { ks.delete(reqKey); if (!ks.size) this.idToKeys.delete(id); }
+            }
+          }
           for (const d of this.resultDecorators) { try { result = (await d(params.name, result)) || result; } catch (e) { log('decorator', e.message); } }
           return reply(result);
         }
@@ -179,9 +217,9 @@ export class McpServer {
         res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
         const sse = (obj) => { if (!res.writableEnded) res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`); };
         const ka = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, 15000);
-        const ids = batch.filter((m) => m.id !== undefined).map((m) => m.id);
-        req.on('close', () => { if (!res.writableEnded) for (const i of ids) target.inflight.get(i)?.abort(); });
-        const results = await Promise.all(batch.map((m) => target.handle(m, sse)));
+        const reqKeys = batch.map(() => crypto.randomUUID());
+        res.on('close', () => { if (!res.writableEnded) for (const k of reqKeys) target.inflight.get(k)?.abort(); });
+        const results = await Promise.all(batch.map((m, idx) => { const fn = (o) => sse(o); fn._reqKey = reqKeys[idx]; return target.handle(m, fn); }));
         for (const r of results) if (r) sse(r);
         clearInterval(ka); res.end();
       } else {

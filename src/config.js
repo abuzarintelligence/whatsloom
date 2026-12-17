@@ -111,6 +111,19 @@ export function buildConfig(argv = []) {
       timeoutSec: num(e.COMMAND_TIMEOUT_SECONDS, 600),
       denylist: list(e.COMMAND_DENYLIST ?? 'rm\\s+-rf\\s+/(\\s|$),format\\s+[a-z]:,mkfs\\.,:\\(\\)\\{').map((r) => { try { return new RegExp(r, 'i'); } catch { return null; } }).filter(Boolean),
     },
+    agentSdk: {
+      apiKey: e.ANTHROPIC_API_KEY || '',
+      model: e.CLAUDE_AGENT_MODEL || '',
+      maxTurns: num(e.CLAUDE_AGENT_MAX_TURNS, 25),
+      permissionMode: e.CLAUDE_AGENT_PERMISSION_MODE || 'acceptEdits',
+      timeoutSec: num(e.CLAUDE_AGENT_TIMEOUT_SECONDS, 600),
+    },
+    recovery: {
+      enabled: bool(e.RECOVERY_ENABLED, true),
+      autoRestart: bool(e.RECOVERY_AUTO_RESTART, true),
+      restartAfterMinutes: Math.max(1, num(e.RECOVERY_RESTART_MINUTES, 5)),
+      checkIntervalSec: Math.max(5, num(e.RECOVERY_CHECK_INTERVAL_SECONDS, 20)),
+    },
     job: {
       defaultHours: num(e.JOB_DEFAULT_HOURS, 12),
       waitDefault: num(e.WAIT_DEFAULT_SECONDS, 3600),

@@ -4,4 +4,8 @@ node_modules/
 .whatsapp-inbox/
 __pycache__/
 *.pyc
-
+data/*.json
+data/*.tmp
+.serena/
+screenshots/
+test-results/

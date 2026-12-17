@@ -10,6 +10,11 @@ import { Workspace, listDrives } from './workspace.js';
 import { walk, globToRegex } from './tools/walk.js';
 import { truncate, tailLines, sleep, log, isProbablyBinary, fmtDuration, expandHome } from './util.js';
 import { PKG_DIR } from './config.js';
+import { SerenaBridge } from './serena_bridge.js';
+import { UI_TEST_RUN_TOOL, runUiTestScript } from './ui_test_runner.js';
+import { SharedCatalog } from './catalog.js';
+import { FileMutex } from './file_mutex.js';
+import { CrewManager } from './crew.js';
 
 const str = (d) => ({ type: 'string', description: d });
 const num = (d) => ({ type: 'number', description: d });
@@ -19,6 +24,44 @@ export function createServer(cfg) {
   const transcriber = new FasterTranscriber({ ...cfg.whisper, ttsVoice: cfg.tts.voice });
   const wa = new WhatsApp(cfg.wa, { stateDir: cfg.stateDir, transcriber });
   const registry = new AgentRegistry({ stateDir: cfg.stateDir, defaultToken: cfg.authToken, port: cfg.httpPort, host: cfg.httpHost });
+  const serena = new SerenaBridge({ prefix: '', cwd: cfg.workspace.initial || process.cwd() });
+  const dataDir = path.join(PKG_DIR, 'data');
+  const notifyAgentInbox = (targetName, text, meta = {}) => {
+    const rt = runtimes.get(targetName);
+    if (!rt) return;
+    rt.box.push({
+      id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      name: meta.from || 'system',
+      text,
+      files: [],
+      routedTo: targetName,
+    });
+  };
+  const catalog = new SharedCatalog(dataDir);
+  const mutex = new FileMutex({ notifyAgent: notifyAgentInbox });
+  const crew = new CrewManager(dataDir, { notifyAgent: notifyAgentInbox });
+  const PLAYBOOKS_DIR = path.join(PKG_DIR, 'playbooks');
+  const listPlaybooks = () => {
+    try {
+      return fs.readdirSync(PLAYBOOKS_DIR)
+        .filter((f) => f.endsWith('.md'))
+        .map((f) => f.replace(/\.md$/i, ''));
+    } catch { return []; }
+  };
+  const readPlaybook = (name) => {
+    const key = String(name || '').trim().replace(/\.md$/i, '');
+    const p = path.join(PLAYBOOKS_DIR, `${key}.md`);
+    if (!fs.existsSync(p)) throw new Error(`Playbook "${key}" not found. Available: ${listPlaybooks().join(', ')}`);
+    return fs.readFileSync(p, 'utf8');
+  };
+  let sendChain = Promise.resolve();
+  const enqueueSend = (fn) => {
+    const p = sendChain.then(fn, fn);
+    sendChain = p.catch(() => {});
+    return p;
+  };
+  let hubRef = null;
   const runtimes = new Map(); // agent name -> { mcp, box, ws, job, ... }  (fully separate state per agent)
   const activeRt = () => runtimes.get(registry.active) || runtimes.get(DEFAULT_AGENT);
   wa.mediaDirFn = () => path.join(activeRt()?.ws.current || cfg.stateDir, '.whatsapp-inbox');
@@ -58,7 +101,7 @@ export function createServer(cfg) {
   const box = new AgentInbox(wa);
   const isActive = () => registry.active === name;
   const tag = () => `[${name}] : `; // every agent's messages are labelled so Sir can tell who is writing
-  const say = (text, o) => wa.sendText(tag() + text, o);
+  const say = (text, o) => enqueueSend(() => wa.sendText(tag() + text, o));
   let touched = false;
   const job = { startedAt: Date.now(), until: Date.now() + cfg.job.defaultHours * 3600e3, goal: '' };
   const procs = new Map(); let procSeq = 0;
@@ -66,8 +109,13 @@ export function createServer(cfg) {
 
   const srv = new McpServer({
     name: 'whatsapp-workspace-mcp', version: '1.0.0',
-    instructions: `You are agent "${name}". ` + 'You are controlled from WhatsApp. FIRST read the playbook resource (playbook://index) or call playbook(). NEVER end your turn: when work is done, send a summary with whatsapp_send and call whatsapp_wait_for_message in a loop until the user tells you to stop.',
+    instructions: `You are agent "${name}". ` + 'Use the LSP symbol tools (find_symbol, get_symbols_overview, find_referencing_symbols, replace_symbol_body, rename_symbol) for semantic code navigation and edits; use background command tools (command_*) for long-running processes; use ui_test_run for batch selector-chain UI tests; use catalog_list/expand for shared skills/plugins/MCPs; use playbook_expand on demand for team_mode, skills_plugins, or mutex_protocol. You are controlled from WhatsApp. FIRST read the playbook resource (playbook://index) or call playbook(). NEVER end your turn: when work is done, send a summary with whatsapp_send and call whatsapp_wait_for_message in a loop until the user tells you to stop.',
   });
+  srv.dynamicToolsProvider = async () => serena.listTools();
+  srv.dynamicToolHandler = async (toolName, args) => {
+    if (!serena.ownsTool(toolName)) return undefined;
+    return serena.callTool(toolName, args);
+  };
 
 
   // ─────────────── sending files to WhatsApp (any file, glob, folder or bare filename)
@@ -146,14 +194,110 @@ export function createServer(cfg) {
     messages: [{ role: 'user', content: { type: 'text', text: `${playbook()}\n\nGoal: ${goal || 'wait for my first WhatsApp message'}` } }],
   }));
   srv.tool('playbook', { description: 'Read the operating playbook (call this first).' }, async () => playbook());
-  srv.tool('server_status', { description: 'WhatsApp, workspace, job and process status.' }, async () => ({
-    json: { agent: name, activeAgent: registry.active, receivesYourMessages: isActive(), whatsapp: wa.info(), workspace: ws.current || null, job: { goal: job.goal, remaining: fmtDuration(job.until - Date.now()) }, processes: [...procs].map(([id, p]) => ({ id, cmd: p.cmd.slice(0, 80), running: !p.done, code: p.code })), http: cfg.http ? `${registry.base || registry.localBase}/mcp` : 'stdio' },
+  srv.tool('server_status', { description: 'WhatsApp, workspace, job, recovery, LSP engine, and process status.' }, async () => ({
+    json: { agent: name, activeAgent: registry.active, receivesYourMessages: isActive(), whatsapp: wa.info(), workspace: ws.current || null, job: { goal: job.goal, remaining: fmtDuration(job.until - Date.now()) }, recovery: hubRef?.recoveryStatus?.() || null, lsp: serena.status(), processes: [...procs].map(([id, p]) => ({ id, cmd: p.cmd.slice(0, 80), running: !p.done, code: p.code })), http: cfg.http ? `${registry.base || registry.localBase}/mcp` : 'stdio' },
   }));
+  srv.tool(UI_TEST_RUN_TOOL.name, {
+    description: UI_TEST_RUN_TOOL.description,
+    input: UI_TEST_RUN_TOOL.inputSchema.properties,
+  }, async (a) => ({ json: await runUiTestScript(a) }));
+
+  // ─────────────── On-demand playbooks (NOT injected into every prompt)
+  srv.tool('playbook_expand', {
+    description: 'Load an on-demand Markdown playbook (omit name to list available playbooks: team_mode, skills_plugins, mutex_protocol).',
+    input: { name: str('playbook name (e.g. team_mode, skills_plugins, mutex_protocol)') },
+    annotations: { readOnlyHint: true },
+  }, async (a) => (a.name ? readPlaybook(a.name) : { json: { playbooks: listPlaybooks() } }));
+
+  // ─────────────── Shared locked Skills / MCP / Plugin Catalog (data/*.json)
+  srv.tool('catalog_list', {
+    description: 'List the shared locked catalog of skills, MCP servers, and plugins (compact metadata only; expand individual items on demand with catalog_expand).',
+    input: { type: str('all (default) | skill | mcp | plugin') },
+    annotations: { readOnlyHint: true },
+  }, async (a) => ({ json: catalog.list(a.type || 'all') }));
+  srv.tool('catalog_expand', {
+    description: 'Expand one skill (full SKILL.md body), MCP definition, or plugin from the shared catalog on demand.',
+    input: { type: str('skill | mcp | plugin'), name: str('item name') },
+    required: ['type', 'name'],
+    annotations: { readOnlyHint: true },
+  }, async (a) => ({ json: catalog.expand(a.type, a.name) }));
+  srv.tool('catalog_attach', {
+    description: 'Attach/register a skill, MCP server, or plugin in the shared catalog (data/*.json) so every agent can use it.',
+    input: {
+      type: str('skill | mcp | plugin'),
+      name: str('unique name'),
+      description: str('short trigger description'),
+      body: str('optional markdown body (for skills)'),
+      url: str('optional URL (for HTTP MCP servers)'),
+      command: str('optional command (for stdio MCP servers)'),
+      args: { type: 'array', items: { type: 'string' }, description: 'optional args (for stdio MCP servers)' },
+      enabled: bool('default true'),
+    },
+    required: ['type', 'name'],
+  }, async (a) => ({ json: catalog.attach(a.type, a, name) }));
+  srv.tool('catalog_import_github', {
+    description: 'Import a Claude-compatible plugin (.claude-plugin/plugin.json, skills/*/SKILL.md, commands/*.md, .mcp.json) or standalone SKILL.md directly from GitHub into the shared data/*.json catalog.',
+    input: { spec: str('owner/repo or https://github.com/owner/repo(/tree/branch/path or /blob/.../SKILL.md)') },
+    required: ['spec'],
+  }, async (a) => ({ json: await catalog.importFromGitHub(a.spec, { attachedBy: name }) }));
+  srv.tool('catalog_remove', {
+    description: 'Remove an item from the shared catalog.',
+    input: { type: str('skill | mcp | plugin'), name: str('item name') },
+    required: ['type', 'name'],
+  }, async (a) => ({ json: catalog.remove(a.type, a.name) }));
+
+  // ─────────────── Crew / Team Mode (persistent in data/crew_state.json)
+  srv.tool('team_status', {
+    description: 'Read the shared persistent team state (phase, goal, plan, hierarchy, todos, memories, recent messages).',
+    annotations: { readOnlyHint: true },
+  }, async () => ({ json: crew.status() }));
+  srv.tool('team_message', {
+    description: 'Send a message to all teammates (to="all") or a specific teammate during planning/execution.',
+    input: { text: str('message'), to: str('all (default) | agent name') },
+    required: ['text'],
+  }, async (a) => ({ json: crew.postMessage({ from: name, to: a.to || 'all', text: a.text, recipients: registry.agents.map((x) => x.name) }) }));
+  srv.tool('team_hierarchy_set', {
+    description: 'Set or update the team lead and member roles/reporting structure.',
+    input: {
+      lead: str('lead agent name'),
+      members: { type: 'object', description: 'map of agentName -> { role, reportsTo }' },
+    },
+  }, async (a) => ({ json: crew.setHierarchy({ lead: a.lead, members: a.members, author: name }) }));
+  srv.tool('team_plan_set', {
+    description: 'Save/update the shared plan and todos (automatically switches phase from planning to executing when todos are provided).',
+    input: {
+      plan: str('overall plan markdown'),
+      todos: { type: 'array', items: { type: 'object' }, description: 'list of { id?, title, owner?, status?, notes? }' },
+    },
+  }, async (a) => ({ json: crew.setPlan({ plan: a.plan, todos: a.todos, author: name }) }));
+  srv.tool('team_todo_claim', {
+    description: 'Claim an unassigned todo from the team plan and mark it in_progress.',
+    input: { id: str('todo id, e.g. T1') },
+    required: ['id'],
+  }, async (a) => ({ json: crew.claimTodo(a.id, name) }));
+  srv.tool('team_todo_update', {
+    description: 'Update status/notes/owner of a team todo.',
+    input: { id: str('todo id'), status: str('pending | in_progress | done | blocked'), notes: str('progress notes'), owner: str('reassign owner') },
+    required: ['id'],
+  }, async (a) => ({ json: crew.updateTodo(a.id, { status: a.status, notes: a.notes, owner: a.owner }, name) }));
+  srv.tool('team_memory_add', {
+    description: 'Save a shared decision/fact to persistent crew memory (survives server restarts).',
+    input: { text: str('memory note') },
+    required: ['text'],
+  }, async (a) => ({ json: crew.addMemory(name, a.text) }));
+  srv.tool('team_complete', {
+    description: 'Mark the team task complete and destroy persisted crew state (data/crew_state.json).',
+    input: { summary: str('final summary') },
+  }, async (a) => ({ json: crew.complete(a.summary) }));
 
   // ─────────────── workspace
   srv.tool('workspace_list_drives', { description: 'List drives/volumes and likely roots to search for workspaces.' }, async () => ({ json: { drives: listDrives(), searchRoots: ws.defaultRoots(), home: os.homedir() } }));
   srv.tool('workspace_find', { description: 'Find project folders (git/package.json/etc.) on any drive by name. Results are numbered; select with workspace_select index.', input: { query: str('name fragment'), roots: { type: 'array', items: { type: 'string' }, description: 'folders/drives to scan (default: home + all drives)' }, max_depth: num('default 4') } }, async (a) => ({ json: ws.find({ query: a.query, roots: a.roots, maxDepth: a.max_depth || 4 }) }));
-  srv.tool('workspace_select', { description: 'Select/switch the active workspace by absolute path, number from last find/recent, bookmark or name. Can be changed any time.', input: { target: str('path | number | name'), bookmark: str('optional bookmark name to save') }, required: ['target'] }, async (a) => ({ json: ws.select(a.target, { bookmark: a.bookmark }) }));
+  srv.tool('workspace_select', { description: 'Select/switch the active workspace by absolute path, number from last find/recent, bookmark or name. Can be changed any time.', input: { target: str('path | number | name'), bookmark: str('optional bookmark name to save') }, required: ['target'] }, async (a) => {
+    const res = ws.select(a.target, { bookmark: a.bookmark });
+    if (res?.current) serena.activateProject(res.current).catch(() => {});
+    return { json: res };
+  });
   srv.tool('workspace_info', { description: 'Current workspace, detected project kinds, git branch, recent + bookmarks.' }, async () => ({ json: { ...ws.describe(), recent: ws.recent, bookmarks: ws.bookmarks } }));
 
   // ─────────────── files (progressive read/write/edit to prevent prompt bloat)
@@ -277,6 +421,8 @@ export function createServer(cfg) {
     required: ['path', 'content'],
   }, async (a) => {
     const f = ws.resolve(a.path);
+    const lock = mutex.checkOrAcquire(f, name, 'write_file');
+    if (!lock.ok) return { text: lock.message, isError: true };
     const existed = fs.existsSync(f);
     const mode = (a.mode || 'overwrite').toLowerCase();
     if (mode === 'create' && existed) throw new Error(`${ws.rel(f)} already exists (mode="create"); use mode="overwrite" or edit_file`);
@@ -326,6 +472,8 @@ export function createServer(cfg) {
     required: ['path'],
   }, async (a) => {
     const f = ws.resolve(a.path, { mustExist: true });
+    const lock = mutex.checkOrAcquire(f, name, 'edit_file');
+    if (!lock.ok) return { text: lock.message, isError: true };
     checkStale(f, a.force);
     let src = fs.readFileSync(f, 'utf8');
     const usesCrlf = src.includes('\r\n');
@@ -393,6 +541,8 @@ export function createServer(cfg) {
     required: ['path', 'start', 'new_text'],
   }, async (a) => {
     const f = ws.resolve(a.path, { mustExist: true });
+    const lock = mutex.checkOrAcquire(f, name, 'change_lines');
+    if (!lock.ok) return { text: lock.message, isError: true };
     checkStale(f, a.force);
     const raw = fs.readFileSync(f, 'utf8');
     const nl = raw.includes('\r\n') ? '\r\n' : '\n';
@@ -407,8 +557,8 @@ export function createServer(cfg) {
     return `Updated ${ws.rel(f)} lines ${a.start}-${end} (${lines.length} total lines)\n${truncate(editSnippet(lines, a.start, snipEnd, 2), 3000, 'end')}`;
   });
 
-  srv.tool('delete_file', { description: 'Delete a file or empty directory.', input: { path: str('path') }, required: ['path'] }, async (a) => { const f = ws.resolve(a.path, { mustExist: true }); fs.rmSync(f, { recursive: false }); readState.delete(f); return `Deleted ${ws.rel(f)}`; });
-  srv.tool('move_file', { description: 'Move/rename.', input: { from: str('src'), to: str('dest') }, required: ['from', 'to'] }, async (a) => { const src = ws.resolve(a.from, { mustExist: true }); const t = ws.resolve(a.to); fs.mkdirSync(path.dirname(t), { recursive: true }); fs.renameSync(src, t); readState.delete(src); touchRead(t); return `Moved to ${ws.rel(t)}`; });
+  srv.tool('delete_file', { description: 'Delete a file or empty directory.', input: { path: str('path') }, required: ['path'] }, async (a) => { const f = ws.resolve(a.path, { mustExist: true }); const lock = mutex.checkOrAcquire(f, name, 'delete_file'); if (!lock.ok) return { text: lock.message, isError: true }; fs.rmSync(f, { recursive: false }); readState.delete(f); mutex.release(f, name, { force: true }); return `Deleted ${ws.rel(f)}`; });
+  srv.tool('move_file', { description: 'Move/rename.', input: { from: str('src'), to: str('dest') }, required: ['from', 'to'] }, async (a) => { const src = ws.resolve(a.from, { mustExist: true }); const t = ws.resolve(a.to); const lockA = mutex.checkOrAcquire(src, name, 'move_file'); if (!lockA.ok) return { text: lockA.message, isError: true }; const lockB = mutex.checkOrAcquire(t, name, 'move_file'); if (!lockB.ok) return { text: lockB.message, isError: true }; fs.mkdirSync(path.dirname(t), { recursive: true }); fs.renameSync(src, t); readState.delete(src); touchRead(t); mutex.release(src, name, { force: true }); return `Moved to ${ws.rel(t)}`; });
 
   srv.tool('list_directory', {
     description: 'List a directory (dirs first, with sizes). Capped to avoid prompt bloat.',
@@ -703,7 +853,7 @@ export function createServer(cfg) {
     } catch { /* */ }
   }, 30000).unref();
 
-  const cleanup = () => { clearInterval(watchdog); for (const p of procs.values()) if (!p.done) killProc(p); };
+  const cleanup = () => { clearInterval(watchdog); mutex.releaseAll(name); for (const p of procs.values()) if (!p.done) killProc(p); };
   const isLive = () => waiting > 0 || (touched && Date.now() - lastCall < 120000);
   return { name, mcp: srv, box, ws, job, commandHandler, cleanup, isLive, lastSeen: () => (touched ? lastCall : 0) };
   }
@@ -725,10 +875,22 @@ export function createServer(cfg) {
   wa.commandHandler = async (msg) => {
     const [cmd, ...rest] = msg.text.trim().split(/\s+/); const arg = rest.join(' ').trim();
     if (cmd === '/agents' || cmd === '/list') return { reply: listText(false) };
+    if (cmd === '/team') {
+      const sub = (rest[0] || 'status').toLowerCase();
+      if (sub === 'reset' || sub === 'clear') { crew.reset(); return { reply: '🗑 Team state cleared and destroyed.' }; }
+      if (sub === 'off' || sub === 'stop') { crew.setActive(false); return { reply: '⏸ Team mode paused (state preserved until /team reset or task completion).' }; }
+      if (sub === 'on') { crew.setActive(true); return { reply: `👥 Team mode ON (phase: ${crew.state.phase}). Send any message to broadcast to all agents.` }; }
+      return { reply: `👥 Team mode: ${crew.state.active ? 'ON' : 'OFF'} · phase: ${crew.state.phase}\nGoal: ${crew.state.goal || '(none)'}\nTodos: ${crew.state.todos.filter((t) => t.status === 'done').length}/${crew.state.todos.length} done\nCommands: /team on | off | status | reset` };
+    }
     if (cmd === '/use' || cmd === '/switch') {
       if (!arg) return { reply: listText(false) };
+      if (arg.toLowerCase() === 'team') {
+        crew.setActive(true);
+        return { reply: `👥 Team mode enabled for all agents (${registry.agents.map((x) => x.name).join(', ')}). Every message now broadcasts to the whole team to plan & collaborate. Use /team reset to clear state.` };
+      }
       const a = registry.find(arg);
       if (!a) return { reply: `❌ no agent "${arg}"\n${listText(false)}` };
+      crew.setActive(false);
       registry.setActive(a.name);
       return { reply: `▶ Now chatting with *${a.name}* ${runtimes.get(a.name)?.isLive() ? '🟢' : '⚪ (not connected yet — it gets your messages as soon as it calls whatsapp_wait_for_message)'}\nOther agents keep working; if they write to you it is prefixed with [name] :` };
     }
@@ -749,13 +911,23 @@ export function createServer(cfg) {
       const targets = new Map(); const bad = [];
       for (const n of names) {
         if (n.toLowerCase() === 'all') { for (const a of registry.agents) targets.set(a.name, a); continue; }
+        if (n.toLowerCase() === 'team') {
+          crew.startTask(rest, registry.agents.map((x) => x.name));
+          for (const a of registry.agents) targets.set(a.name, a);
+          continue;
+        }
         const a = registry.find(n); if (a) targets.set(a.name, a); else bad.push(n);
       }
       if (bad.length || !rest) {
-        wa.sendText(bad.length ? `❌ no agent: ${bad.map((b) => '@' + b).join(', ')}\n${listText(false)}` : 'Usage: @agent message  ·  @a @b message  ·  @all message', { quiet: true }).catch(() => {});
+        wa.sendText(bad.length ? `❌ no agent: ${bad.map((b) => '@' + b).join(', ')}\n${listText(false)}` : 'Usage: @agent message  ·  @a @b message  ·  @team message  ·  @all message', { quiet: true }).catch(() => {});
         return;
       }
       for (const a of targets.values()) (runtimes.get(a.name) || ensure(a)).box.push({ ...msg, text: rest, routedTo: a.name });
+      return;
+    }
+    if (crew.state.active) {
+      if (!crew.state.goal) crew.startTask(msg.text, registry.agents.map((x) => x.name));
+      for (const a of registry.agents) (runtimes.get(a.name) || ensure(a)).box.push({ ...msg, text: msg.text, routedTo: a.name });
       return;
     }
     activeRt().box.push(msg);
@@ -766,10 +938,10 @@ export function createServer(cfg) {
   };
 
   const defaultMcp = runtimes.get(DEFAULT_AGENT).mcp;
-  defaultMcp.healthInfo = () => ({ whatsapp: wa.info().status, active: registry.active, agents: registry.agents.map((a) => ({ name: a.name, live: runtimes.get(a.name)?.isLive() })) });
+  defaultMcp.healthInfo = () => ({ whatsapp: wa.info().status, active: registry.active, recovery: hubRef?.recoveryStatus?.() || null, lsp: serena.status(), agents: registry.agents.map((a) => ({ name: a.name, live: runtimes.get(a.name)?.isLive() })) });
 
   const hub = {
-    registry, runtimes, wa,
+    registry, runtimes, wa, serena, recoveryStatus: null,
     serveHttp: ({ port, host }) => defaultMcp.serveHttp({ port, host, resolve: (tok) => { const a = registry.byToken(tok); return a ? runtimes.get(a.name)?.mcp || null : null; } }),
     serveStdio: (onEnd) => { defaultMcp.onStdinEnd = onEnd; defaultMcp.serveStdio(); },
     setBase: (base) => registry.setBase(base),
@@ -807,7 +979,8 @@ export function createServer(cfg) {
       if (cfg.wa.announceStart && wa.creator) wa.sendText(`🟢 Agent MCP online. Active agent: ${registry.active}. Workspace: ${rt.ws.current || 'none — send /ws find <name>'}\nSend /help for commands${registry.agents.length > 1 ? ' · /agents to switch' : ''}.`, { quiet: true }).catch(() => {});
       wa.on('creator', () => wa.sendText(`✅ Verified. Workspace: ${activeRt().ws.current || 'none — /ws find <name>'}. /help for commands.`).catch(() => {}));
     },
-    cleanup: () => { for (const r of runtimes.values()) r.cleanup(); transcriber.stop(); wa.stopped = true; },
+    cleanup: () => { for (const r of runtimes.values()) r.cleanup(); serena.stop(); transcriber.stop(); wa.stopped = true; },
   };
+  hubRef = hub;
   return hub;
 }
