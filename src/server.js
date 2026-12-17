@@ -15,6 +15,7 @@ import { UI_TEST_RUN_TOOL, runUiTestScript } from './ui_test_runner.js';
 import { SharedCatalog } from './catalog.js';
 import { FileMutex } from './file_mutex.js';
 import { CrewManager } from './crew.js';
+import { uploadFilesBatch, readImageAsMcpContent } from './media_transfer.js';
 
 const str = (d) => ({ type: 'string', description: d });
 const num = (d) => ({ type: 'number', description: d });
@@ -510,6 +511,46 @@ export function createServer(cfg) {
         ...(nextOffset < st.size ? { nextOffset } : {}),
         data_base64: buf.toString('base64'),
       },
+    };
+  });
+
+  srv.tool('upload_files', {
+    description: 'Upload or download multiple binary/text files in parallel (images, PDFs, media, assets) with automatic CPU/RAM-aware concurrency throttling.',
+    input: {
+      items: {
+        type: 'array',
+        description: 'Array of { path, url? | data_base64?, mode? ("overwrite" | "append") }',
+        items: {
+          type: 'object',
+          properties: {
+            path: str('destination file path inside workspace'),
+            url: str('public http(s) URL to download'),
+            data_base64: str('base64-encoded binary content'),
+            mode: str('overwrite (default) | append'),
+          },
+          required: ['path'],
+        },
+      },
+      concurrency: num('optional max parallel transfers (auto-capped to safe CPU/RAM limit)'),
+    },
+    required: ['items'],
+  }, async (a) => {
+    const res = await uploadFilesBatch(a.items, { ws, mutex, agentName: name, concurrency: a.concurrency, touchRead });
+    return { json: res, ...(res.ok ? {} : { isError: true }) };
+  });
+
+  srv.tool('view_image', {
+    description: 'Inspect an image file in the workspace directly as an MCP image content block (supports png, jpg, gif, webp, svg, bmp up to 4 MB).',
+    input: {
+      path: str('image file path inside workspace'),
+    },
+    required: ['path'],
+  }, async (a) => {
+    const f = ws.resolve(a.path, { mustExist: true });
+    const img = readImageAsMcpContent(f);
+    return {
+      text: `${ws.rel(f)} (${img.mimeType}, ${(img.bytes / 1024).toFixed(1)} KB)`,
+      images: [{ data: img.data, mimeType: img.mimeType }],
     };
   });
 
