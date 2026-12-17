@@ -106,7 +106,7 @@ export function createServer(cfg) {
   let touched = false;
   const job = { startedAt: Date.now(), until: Date.now() + cfg.job.defaultHours * 3600e3, goal: '' };
   const procs = new Map(); let procSeq = 0;
-  let lastProgressAt = 0, lastProgressText = '', lastCall = Date.now(), waiting = 0, warnedId = null;
+  let lastProgressAt = 0, lastProgressText = '', lastCall = Date.now(), waiting = 0, warnedId = null, safeWaitSec = null;
 
   const srv = new McpServer({
     name: 'whatsapp-workspace-mcp', version: '1.0.0',
@@ -117,6 +117,13 @@ export function createServer(cfg) {
     if (!serena.ownsTool(toolName)) return undefined;
     return serena.callTool(toolName, args);
   };
+  const LOOP_REMIND_TOOLS = new Set(['whatsapp_send', 'whatsapp_send_voice', 'whatsapp_send_file']);
+  srv.decorate((toolName, result) => {
+    if (!LOOP_REMIND_TOOLS.has(toolName) || result?.isError || !Array.isArray(result?.content)) return result;
+    if (job.until <= Date.now()) return result;
+    const content = [...result.content, { type: 'text', text: '[loop: call whatsapp_wait_for_message() when done]' }];
+    return { ...result, content };
+  });
 
 
   // ─────────────── sending files to WhatsApp (any file, glob, folder or bare filename)
@@ -934,17 +941,31 @@ export function createServer(cfg) {
   srv.tool('whatsapp_check_messages', { description: 'Non-blocking: fetch new WhatsApp messages (text + saved attachment paths). Call between steps of long tasks so the user can interject.' }, async () => { const m = box.take(); return m.length ? fmtMsgs(m) : 'No new messages.'; });
   srv.tool('whatsapp_wait_for_message', { description: `WATCHDOG / KEEP-ALIVE. Blocks (cheaply, no tokens) until the user sends a WhatsApp message, then returns it immediately. Default wait is long (${cfg.job.waitDefault}s, max ${cfg.job.waitMax}s) with heartbeats. If it returns "no_message" just call it again. Call this whenever done or idle — NEVER end your turn while job time remains.`, input: { seconds: num(`max block; default ${cfg.job.waitDefault}, max ${cfg.job.waitMax}. Omit it (best). Values below WAIT_MIN_SECONDS are raised to it.`) } }, async (a, ctx) => {
     waiting++;
+    const waitStartedAt = Date.now();
     try {
       const left0 = job.until - Date.now();
-      const ms = Math.max(1000, Math.min(Math.max(a.seconds || cfg.job.waitDefault, cfg.job.waitMin) * 1000, cfg.job.waitMax * 1000, left0 > 0 ? left0 : 1000)); const end = Date.now() + ms; let hb = 0;
+      const baseSec = a.seconds || cfg.job.waitDefault;
+      const cappedSec = safeWaitSec !== null ? Math.min(baseSec, safeWaitSec) : baseSec;
+      const ms = Math.max(1000, Math.min(Math.max(cappedSec, Math.min(cfg.job.waitMin, safeWaitSec ?? cfg.job.waitMin)) * 1000, cfg.job.waitMax * 1000, left0 > 0 ? left0 : 1000));
+      const end = Date.now() + ms; let hb = 0;
       while (Date.now() < end && !box.peek() && !ctx.signal.aborted) {
         await box.wait(Math.min(10000, end - Date.now()), ctx.signal);
-        if (Date.now() - hb > 10000) { hb = Date.now(); ctx.progress(`👀 watching WhatsApp… job time left ${fmtDuration(job.until - Date.now())}`); }
+        if (Date.now() - hb > 10000) { hb = Date.now(); ctx.progress(`watching WhatsApp… left ${fmtDuration(job.until - Date.now())}`); }
+      }
+      if (ctx.signal.aborted && !box.peek()) {
+        const survivedSec = Math.floor((Date.now() - waitStartedAt) / 1000);
+        if (survivedSec >= 15) {
+          const nextCap = Math.max(30, Math.min(safeWaitSec ?? cfg.job.waitMax, Math.floor(survivedSec * 0.8)));
+          if (safeWaitSec === null || nextCap < safeWaitSec) {
+            safeWaitSec = nextCap;
+            log(`[${name}] adaptive wait cap set to ${safeWaitSec}s (client aborted after ${survivedSec}s)`);
+          }
+        }
       }
       const msgs = box.take(); const left = job.until - Date.now();
-      if (msgs.length) return `${fmtMsgs(msgs)}\n\n(job time left: ${fmtDuration(left)}) Reply with whatsapp_send / whatsapp_progress, do the work, then call whatsapp_wait_for_message again.`;
-      if (left <= 0) return 'job_expired: the job time window ended. Send a final whatsapp_send summary. If you want to continue, call job_extend first.';
-      return `no_message. Job open for ${fmtDuration(left)} more. Call whatsapp_wait_for_message again now — do not finish.`;
+      if (msgs.length) return `${fmtMsgs(msgs)}\n\n[left=${fmtDuration(left)} | Reply, then call whatsapp_wait_for_message()]`;
+      if (left <= 0) return 'job_expired: window ended. Send final whatsapp_send summary or call job_extend.';
+      return `IDLE | left=${fmtDuration(left)} | NEXT: call whatsapp_wait_for_message() immediately. Output no text.`;
     } finally { waiting--; }
   });
   srv.tool('job_extend', { description: 'Set/extend how long the session stays open waiting for WhatsApp (hours from now). Also records the current goal.', input: { hours: num('default JOB_DEFAULT_HOURS'), goal: str('what you are working on') } }, async (a) => { job.until = Date.now() + (a.hours || cfg.job.defaultHours) * 3600e3; if (a.goal) job.goal = a.goal; return `job open until ${new Date(job.until).toISOString()} (${fmtDuration(job.until - Date.now())})`; });
