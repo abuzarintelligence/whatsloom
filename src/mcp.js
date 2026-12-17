@@ -215,19 +215,30 @@ export class McpServer {
       const wantsSse = String(req.headers.accept || '').includes('text/event-stream');
       if (wantsSse) {
         res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-        const sse = (obj) => { if (!res.writableEnded) res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`); };
-        const ka = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, 15000);
+        res.flushHeaders?.();
+        const safeWrite = (chunk) => { try { if (!res.writableEnded && !res.destroyed) res.write(chunk); } catch { /* ignore closed socket */ } };
+        const sse = (obj) => safeWrite(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);
+        const ka = setInterval(() => safeWrite(': keepalive\n\n'), 10000);
+        if (typeof ka.unref === 'function') ka.unref();
         const reqKeys = batch.map(() => crypto.randomUUID());
-        res.on('close', () => { if (!res.writableEnded) for (const k of reqKeys) target.inflight.get(k)?.abort(); });
+        res.on('close', () => {
+          clearInterval(ka);
+          if (!res.writableEnded) for (const k of reqKeys) target.inflight.get(k)?.abort();
+        });
         const results = await Promise.all(batch.map((m, idx) => { const fn = (o) => sse(o); fn._reqKey = reqKeys[idx]; return target.handle(m, fn); }));
         for (const r of results) if (r) sse(r);
-        clearInterval(ka); res.end();
+        clearInterval(ka);
+        if (!res.writableEnded && !res.destroyed) res.end();
       } else {
         const results = (await Promise.all(batch.map((m) => target.handle(m)))).filter(Boolean);
         res.writeHead(200, { ...headers, 'Content-Type': 'application/json' }).end(JSON.stringify(Array.isArray(msg) ? results : results[0]));
       }
     });
-    server.requestTimeout = 0; server.headersTimeout = 60000; server.keepAliveTimeout = 75000;
+    server.requestTimeout = 0; server.headersTimeout = 120000; server.keepAliveTimeout = 115000;
+    server.on('clientError', (err, socket) => {
+      if (err?.code === 'ECONNRESET' || !socket.writable) return;
+      try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { /* ignore */ }
+    });
     return new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => { log(`MCP HTTP transport on http://${host}:${port}/mcp`); resolve(server); });

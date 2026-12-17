@@ -445,6 +445,74 @@ export function createServer(cfg) {
     return `${existed ? 'Overwrote' : 'Created'} ${ws.rel(f)} (${a.content.split('\n').length} lines, ${kb} KB)`;
   });
 
+  srv.tool('write_binary_file', {
+    description: 'Write, append, or download a binary file (images, PDFs, audio, archives) into the workspace from base64 data or an http(s) URL (creates parent dirs).',
+    input: {
+      path: str('destination file path inside workspace'),
+      data_base64: str('base64-encoded binary content (omit when using url)'),
+      url: str('public http(s) URL to download directly into path (omit when using data_base64)'),
+      mode: str('overwrite (default) | append (for chunked base64 uploads)'),
+    },
+    required: ['path'],
+  }, async (a) => {
+    const f = ws.resolve(a.path);
+    const lock = mutex.checkOrAcquire(f, name, 'write_binary_file');
+    if (!lock.ok) return { text: lock.message, isError: true };
+    const mode = (a.mode || 'overwrite').toLowerCase();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    let buf;
+    if (a.url) {
+      if (!/^https?:\/\//i.test(a.url)) throw new Error('url must start with http:// or https://');
+      const res = await fetch(a.url, { signal: AbortSignal.timeout(60000) });
+      if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+      buf = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(f, buf);
+    } else if (typeof a.data_base64 === 'string') {
+      buf = Buffer.from(a.data_base64.replace(/\s+/g, ''), 'base64');
+      if (mode === 'append') fs.appendFileSync(f, buf);
+      else fs.writeFileSync(f, buf);
+    } else {
+      throw new Error('Provide either data_base64 or url.');
+    }
+    touchRead(f);
+    const total = fs.statSync(f).size;
+    return `${mode === 'append' && !a.url ? 'Appended' : 'Saved'} ${ws.rel(f)} (+${(buf.length / 1024).toFixed(1)} KB, total ${(total / 1024).toFixed(1)} KB)`;
+  });
+
+  srv.tool('read_binary_file', {
+    description: 'Read a binary file from the workspace as base64 (with optional byte offset/length for chunked export).',
+    input: {
+      path: str('file path inside workspace'),
+      offset: num('byte offset (default 0)'),
+      length: num('max bytes to read (default 131072, max 1048576)'),
+    },
+    required: ['path'],
+  }, async (a) => {
+    const f = ws.resolve(a.path, { mustExist: true });
+    const st = fs.statSync(f);
+    if (st.isDirectory()) throw new Error(`${ws.rel(f)} is a directory`);
+    const offset = Math.max(0, Number(a.offset) || 0);
+    const len = Math.min(1048576, Math.max(1, Number(a.length) || 131072));
+    const readLen = Math.max(0, Math.min(len, st.size - offset));
+    const buf = Buffer.alloc(readLen);
+    if (readLen > 0) {
+      const fd = fs.openSync(f, 'r');
+      try { fs.readSync(fd, buf, 0, readLen, offset); } finally { fs.closeSync(fd); }
+    }
+    const nextOffset = offset + readLen;
+    return {
+      json: {
+        path: ws.rel(f),
+        totalBytes: st.size,
+        offset,
+        bytesRead: readLen,
+        eof: nextOffset >= st.size,
+        ...(nextOffset < st.size ? { nextOffset } : {}),
+        data_base64: buf.toString('base64'),
+      },
+    };
+  });
+
   srv.tool('edit_file', {
     description: 'Exact string replacement (CRLF-aware). Supports single edit (old_string/new_string) or atomic multi-edit (edits array). Returns compact context snippet.',
     input: {

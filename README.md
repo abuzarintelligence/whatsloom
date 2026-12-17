@@ -44,7 +44,8 @@ Unlike unofficial WhatsApp Web libraries that risk account bans and expire QR se
 - **Shared On-Demand Skills, MCP & Plugin Catalog:** Store reusable skills, MCP server entries, and plugins in `data/*.json` (gitignored per user). Agents browse compact metadata with `catalog_list`, expand full instructions on demand with `catalog_expand`, attach new entries with `catalog_attach`, and import Claude-compatible GitHub repos (`.claude-plugin/plugin.json`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`) via `catalog_import_github`.
 - **Persistent Crew / Team Mode:** Use `/use team` or `@team <message>` to dispatch a shared goal to every connected agent. Agents communicate via `team_message`, agree on a plan and hierarchy (`team_plan_set`, `team_hierarchy_set`), claim/update todos independently (`team_todo_claim`, `team_todo_update`), and persist shared decisions (`team_memory_add`) across restarts in `data/crew_state.json` until `team_complete` or `/team reset`.
 - **On-Demand Playbooks (`playbook_expand`):** Detailed workflow guides (`team_mode`, `skills_plugins`, `mutex_protocol`) stay tucked away until an agent actually needs them—keeping idle context lean.
-- **Auto-Recovery & Outbound Serialization:** Built-in recovery (`src/recovery.js`) and serialized outbound message queuing prevent race conditions when multiple agents report back simultaneously.
+- **Auto-Recovery, SSE Keepalives & Outbound Serialization:** Built-in recovery (`src/recovery.js`), 10-second SSE keepalives with safe disconnect cleanup, tuned HTTP keep-alive timeouts (`115s`/`120s`), and serialized outbound message queuing keep long-running multi-agent sessions connected cleanly across tunnels.
+- **Binary File Upload & Export (`write_binary_file`, `read_binary_file`):** Upload or download images, PDFs, audio, and archives directly into your workspace via base64 chunks or `http(s)` URLs, or export binaries in byte-ranged chunks.
 
 ## Supported MCP Clients (Not Limited to These)
 
@@ -385,15 +386,35 @@ Agents and tokens persist in `<STATE_DIR>/agents.json` across restarts. Set `NGR
   - Crew state persists across server restarts in `data/crew_state.json` (gitignored) and is cleared only on `team_complete` or `/team reset`.
 - **Automatic sender tagging:** Every outgoing agent message is automatically prefixed (`[cursor] :`, `[windsurf] :`, `[claude] :`, `[gemini] :`, etc.) so you always know which tool is reporting back.
 
-## Shared Skills, MCP & Plugin Catalog
+## Crew Mode, MCP Servers, Agent Skills & Plugins: How Everything Works Together
 
-Instead of stuffing every skill or plugin instruction into every agent's system prompt, `WhatsLoom` maintains a **shared locked catalog** under `data/` (`skills.json`, `mcps.json`, `plugins.json` — gitignored per user):
+Modern AI coding setups fail in two opposite ways: either every agent starts blind (missing repo conventions and reusable workflows), or every server dumps dozens of giant tool schemas and markdown instructions into the system prompt—wasting tokens and degrading accuracy.
 
-- **`catalog_list`** returns compact metadata only (names, descriptions, types) so idle context stays tiny.
-- **`catalog_expand`** loads the full instructions or configuration of a single entry on demand.
-- **`catalog_attach`** lets you or an agent attach a new skill, MCP entry, or plugin to the shared catalog for every connected agent.
-- **`catalog_import_github`** imports Claude-compatible GitHub repositories (`.claude-plugin/plugin.json`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`).
-- **`catalog_remove`** removes an entry from the shared catalog.
+`WhatsLoom` solves both with **progressive disclosure** across four complementary layers:
+
+| Layer | What It Gives Agents | Context / Token Cost | Discovery in `WhatsLoom` | Storage (gitignored) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Crew (Multi-Agent Team)** | Shared goal, role hierarchy, todo claiming, shared memory, automatic internal file locking | Lean—only active crew state is checked on demand | `/use team`, `@team`, `team_status` | `data/crew_state.json` |
+| **MCP Servers** | Live standardized tool access (files, terminal, LSP symbols, UI tests, external APIs) over `stdio` or Streamable HTTP | Schemas loaded per connected server; extra entries stay locked in catalog | `catalog_list` → `catalog_expand` | `data/mcps.json` |
+| **Agent Skills (`SKILL.md`)** | Reusable workflows, playbooks, scripts, and domain know-how loaded only when relevant | **Minimal**—compact name/description metadata until expanded | `catalog_list` → `catalog_expand` / `playbook_expand` | `data/skills.json` |
+| **Plugins** | Versioned bundles combining skills (`skills/*/SKILL.md`), slash commands (`commands/*.md`), and MCP configs (`.mcp.json`) | **Minimal**—imported into the shared locked catalog, expanded per task | `catalog_import_github` → `catalog_expand` | `data/plugins.json` |
+
+### Shared Skills, MCP & Plugin Catalog (Claude-Compatible)
+
+Every connected agent—whether Cursor, Claude Code, Gemini, Windsurf, or a custom MCP client—shares the **same locked catalog** under `data/` (`skills.json`, `mcps.json`, `plugins.json`, all gitignored per user):
+
+- **`catalog_list`** returns compact metadata only (name, type, short description, source) so idle context stays tiny.
+- **`catalog_expand`** loads the full `SKILL.md` body, command instructions, or MCP server config strictly when a task needs it.
+- **`catalog_attach`** lets you—or any agent—publish a new skill, MCP entry, or plugin to the shared catalog so the whole crew can reuse it immediately.
+- **`catalog_import_github`** imports Claude-compatible GitHub repositories following the standard layout (`.claude-plugin/plugin.json`, `skills/<name>/SKILL.md`, `commands/*.md`, `.mcp.json`) directly into `data/*.json`.
+- **`catalog_remove`** cleanly removes entries from the shared catalog.
+
+### Why Separate Crew Mode, Skills, MCP & Plugins?
+
+- **Use Agent Skills (`SKILL.md`)** for repeatable *know-how* (testing checklists, release procedures, code-style rules) that requires no running server.
+- **Use MCP Servers** for governed *live access* to files, terminals, browsers, databases, and LSP symbol engines across any AI client.
+- **Use Plugins** to share and install a complete *bundle* (skills + commands + MCP definitions) from a single GitHub repository across your entire team.
+- **Use Crew Mode (`/use team` / `@team`)** whenever a task spans multiple specialties—frontend, backend, tests, docs—so agents coordinate their own plan, hierarchy, and file edits safely without stepping on each other.
 
 ## Talk to Your Code — 100% Free Two-Way Voice
 
@@ -443,7 +464,7 @@ Slash commands are handled **instantly by the server**, even while an AI agent i
 | :--- | :--- | :--- |
 | **Playbooks & Session** | `playbook`, `playbook_expand`, `server_status`, `job_extend` | Load core operating rules (`PLAYBOOK.md`), expand specialized playbooks on demand (`team_mode`, `skills_plugins`, `mutex_protocol`), inspect server/LSP/recovery health, extend session hours. |
 | **Workspace Discovery** | `workspace_list_drives`, `workspace_find`, `workspace_select`, `workspace_info` | Scan every local drive for repos (`git`, `package.json`, `Cargo.toml`, `go.mod`, etc.) and switch projects dynamically. |
-| **File Operations** | `read_file`, `write_file`, `edit_file`, `change_lines`, `delete_file`, `move_file`, `list_directory` | Progressive anti-bloat reading (`outline`, `head_tail`, `info`, line ranges), atomic multi-edits, CRLF-aware patching, and automatic internal cross-agent file locking. |
+| **File Operations** | `read_file`, `write_file`, `write_binary_file`, `read_binary_file`, `edit_file`, `change_lines`, `delete_file`, `move_file`, `list_directory` | Progressive anti-bloat reading (`outline`, `head_tail`, `info`, line ranges), atomic multi-edits, CRLF-aware patching, base64/URL binary upload & chunked export, and automatic internal cross-agent file locking. |
 | **Code Search & LSP** | `search_files`, `grep_search`, `find_definition` + dynamic LSP symbol tools | Paginated glob/regex search plus semantic symbol lookup, references, diagnostics, and symbol-level edits across your project. |
 | **UI Testing** | `ui_test_run` | Run multi-step selector-chain Playwright tests in one session with step timings, console/page/HTTP error capture, and automatic failure screenshots. |
 | **Terminal & Processes** | `execute_command`, `command_output`, `command_input`, `command_kill`, `command_list` | Run builds/tests with live WhatsApp tail streaming (`notify: true`), manage background dev servers, and answer interactive stdin prompts. |
