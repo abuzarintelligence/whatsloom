@@ -1,7 +1,8 @@
 {
   "name": "whatsloom",
   "version": "1.1.0",
-  "description": "WhatsLoom — Control local AI coding agents and multi-agent teams from WhatsApp with LSP symbol intelligence, batch UI testing, shared on-demand skill/plugin catalogs, internal file locking, auto-recovery, and two-way voice notes.",
+  "mcpName": "io.github.abuzarintelligence/whatsloom",
+  "description": "WhatsLoom - WhatsApp MCP server to control Claude Code, Cursor, Windsurf, Copilot, Gemini & ChatGPT from your phone via Meta's official /agent/v1 API, with multi-agent Crew Mode, LSP tools, UI testing & free two-way voice.",
   "type": "module",
   "main": "src/index.js",
   "bin": {
@@ -41,6 +42,9 @@
     "whatsapp",
     "whatsapp-agent",
     "whatsapp-mcp",
+    "whatsapp-mcp-server",
+    "claude-code",
+    "claude-code-remote",
     "cursor",
     "windsurf",
     "vscode",
@@ -49,18 +53,19 @@
     "roo-code",
     "zed",
     "claude",
-    "claude-code",
     "gemini",
     "chatgpt",
     "codex",
     "ai-coding-agent",
+    "remote-coding",
     "multi-agent",
+    "lsp",
+    "playwright",
     "voice-notes",
     "voice-assistant",
     "streamable-http",
     "ngrok",
-    "workspace",
-    "zero-dependency"
+    "workspace"
   ],
   "files": [
     "bin",
@@ -73,6 +78,7 @@
     "CONTRIBUTING.md",
     "ROADMAP.md",
     "llms.txt",
+    "llms-install.md",
     ".env.example"
   ]
 }

@@ -1,25 +1,33 @@
-# whatsapp-code-mcp
+# WhatsLoom
 
-> Zero-dependency Node.js Model Context Protocol (MCP) server built on Meta's official WhatsApp Agent Platform API (`/agent/v1`) to remote-control any MCP-compatible coding agent or IDE — including, but not limited to, Cursor, Windsurf, VS Code (GitHub Copilot MCP), Cline, Roo Code, Zed, Claude Code, Claude Desktop, Gemini CLI, OpenAI Codex CLI, and ChatGPT — from one WhatsApp chat.
+> Open-source Node.js Model Context Protocol (MCP) server built on Meta's official WhatsApp Agent Platform API (`/agent/v1`) to control Claude Code, Cursor, Windsurf, VS Code Copilot, Cline, Roo Code, Zed, Gemini, ChatGPT, and OpenAI Codex from your phone over WhatsApp.
 
 ## Core Capabilities
-- Client-agnostic MCP server: works with any MCP-compatible IDE, CLI, desktop app, or web connector over local `stdio` or remote Streamable HTTP (`/mcp/<token>` via ngrok).
-- Official Meta WhatsApp Agent Platform API (`/agent/v1`) via long-polling — no unofficial WhatsApp Web scraping, no ban risk, no webhooks required.
-- Zero npm runtime dependencies (Node.js >= 18.17, pure ES Modules). Project-local ngrok v3 auto-installed into `vendor/ngrok/`.
-- Multi-agent orchestration in one WhatsApp chat: `/new <name>`, `/agents`, `/use <name>`, `@cursor`, `@windsurf`, `@cline`, `@claude`, `@gemini`, `@chatgpt`, `@all`, with automatic `[agent] :` sender prefixes and isolated workspaces/processes.
-- Two-way free voice notes: incoming voice notes transcribed locally via Faster-Whisper (`[VN]...[/VN]`), outgoing spoken replies via Microsoft Edge TTS (`[voice]...[/voice]` or `whatsapp_send_voice`).
-- Never-terminating keep-alive watchdog loop (`whatsapp_wait_for_message`) with zero-token idle blocking and server-side idle alerts.
-- 24 MCP tools across workspace discovery, file editing, code search, background shell execution, and bidirectional WhatsApp file/media transfer.
+- Client-agnostic MCP server: connects any MCP-compatible IDE, CLI, desktop app, or web connector over local `stdio` or remote Streamable HTTP (`/mcp/<token>` via built-in local `ngrok` v3).
+- Official Meta WhatsApp Agent Platform API (`/agent/v1`) over long-polling: zero account ban risk, no QR code re-scanning, no webhooks, and no Meta Business verification required.
+- Multi-agent orchestration and persistent Crew Mode: run `@cursor`, `@windsurf`, `@cline`, `@claude`, `@gemini`, `@chatgpt`, or custom-named agents in one WhatsApp chat with `/use team`, `@team`, shared plans, todo claiming, shared memory (`data/crew_state.json`), and automatic internal cross-agent file locking.
+- Semantic LSP code intelligence and batch UI testing: dynamic Language Server Protocol symbol tools (definitions, references, diagnostics, safe renames) plus single-session Playwright selector-chain testing (`ui_test_run`) with automatic failure screenshots.
+- Shared on-demand Skills, MCP, and Plugin Catalog: locked per-user `data/*.json` registry (`catalog_list`, `catalog_expand`, `catalog_attach`, `catalog_import_github`, `catalog_remove`) compatible with Claude plugin repositories (`.claude-plugin/plugin.json`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`).
+- Free two-way voice notes: local Faster-Whisper transcription for incoming voice messages and Microsoft Edge TTS for outgoing spoken replies (`whatsapp_send_voice` or `[voice]...[/voice]`), with zero paid voice APIs.
+- Never-terminating zero-token idle loop: `whatsapp_wait_for_message` blocks cleanly for up to 12 hours with 10-second MCP heartbeats and server-side idle alerts.
+- Parallel media and binary file tools: `upload_files`, `write_binary_file`, `read_binary_file`, and `view_image` with CPU/RAM-aware concurrency throttling.
 
 ## Key Files
-- [README.md](./README.md): Full documentation, client configs (Cursor, Windsurf, VS Code, Cline, Roo Code, Zed, Claude Code, Claude Desktop, Gemini CLI, Codex CLI, Streamable HTTP), architecture diagram, comparison table, troubleshooting, and FAQ.
+- [README.md](./README.md): Search-optimized overview, animated demos, 5-minute Quick Start, client configs, comparison table, architecture diagram, tool reference, and FAQ.
+- [llms-install.md](./llms-install.md): Concise machine-readable installation guide for AI coding agents (Cline, Claude Code, Cursor).
 - [PLAYBOOK.md](./PLAYBOOK.md): Operating contract for AI agents controlled via WhatsApp.
 - [.env.example](./.env.example): All environment variables and defaults.
 - [src/server.js](./src/server.js): MCP tool definitions, slash-command router, and multi-agent hub.
 - [src/whatsapp.js](./src/whatsapp.js): Meta WhatsApp Agent Platform API client (`/agent/v1`).
 - [src/agents.js](./src/agents.js): Multi-agent registry, private inboxes, and standby prompt generator.
+- [src/crew.js](./src/crew.js): Persistent Crew/Team mode state and coordination.
+- [src/catalog.js](./src/catalog.js): Shared on-demand Skills, MCP, and GitHub Plugin catalog.
+- [src/file_mutex.js](./src/file_mutex.js): Automatic internal cross-agent file locking.
+- [src/serena_bridge.js](./src/serena_bridge.js): Dynamic LSP semantic code tools bridge.
+- [src/ui_test_runner.js](./src/ui_test_runner.js): Batch Playwright selector-chain UI test runner.
 - [src/transcribe_worker.py](./src/transcribe_worker.py): Local Faster-Whisper transcription and Edge TTS worker.
 
 ## Repository
-- GitHub: https://github.com/abuzarintelligence/whatsapp-code-mcp
+- GitHub: https://github.com/abuzarintelligence/whatsloom
+- Docs Hub: https://zotabot.com/whatsapp-mcp
 - License: MIT
