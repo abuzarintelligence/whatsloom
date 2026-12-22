@@ -121,6 +121,8 @@ export function buildConfig(argv = []) {
     recovery: {
       enabled: bool(e.RECOVERY_ENABLED, true),
       autoRestart: bool(e.RECOVERY_AUTO_RESTART, true),
+      restartOnNgrokDown: bool(e.NGROK_WATCHDOG_RESTART_ON_DOWN ?? e.RECOVERY_RESTART_ON_NGROK_DOWN, true),
+      healthFailsBeforeRestart: Math.max(1, num(e.NGROK_WATCHDOG_FAILS, 2)),
       restartAfterMinutes: Math.max(1, num(e.RECOVERY_RESTART_MINUTES, 5)),
       checkIntervalSec: Math.max(5, num(e.RECOVERY_CHECK_INTERVAL_SECONDS, 20)),
     },

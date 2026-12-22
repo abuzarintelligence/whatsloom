@@ -1,10 +1,43 @@
 import { spawn } from 'node:child_process';
 import { log, fmtDuration } from './util.js';
 
+/**
+ * External ngrok health probe: checks the public ngrok URL's /health endpoint
+ * from outside so a dropped tunnel, dead network, or ngrok edge error is caught
+ * even when the local ngrok child process is still alive.
+ */
+export async function probeExternalNgrok(base, { fetchImpl = fetch, timeoutMs = 10000 } = {}) {
+  if (!base || !/^https?:\/\//i.test(base)) return false;
+  const url = `${base.replace(/\/+$/, '')}/health`;
+  try {
+    const res = await fetchImpl(url, {
+      headers: {
+        'ngrok-skip-browser-warning': '1',
+        'cache-control': 'no-cache',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const ngrokErr = res.headers?.get?.('ngrok-error-code');
+    if (ngrokErr) {
+      await res.body?.cancel?.().catch(() => {});
+      return false;
+    }
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return false;
+    }
+    const data = await res.json().catch(() => null);
+    return Boolean(data && data.ok === true);
+  } catch {
+    return false;
+  }
+}
+
 export class RecoveryManager {
   constructor({
     enabled = true,
     autoRestart = true,
+    restartOnDown = false,
     restartAfterMs = 5 * 60 * 1000,
     checkIntervalMs = 20 * 1000,
     backoffBaseMs = 10 * 1000,
@@ -19,7 +52,7 @@ export class RecoveryManager {
     logger = log,
   } = {}) {
     Object.assign(this, {
-      enabled, autoRestart, restartAfterMs, checkIntervalMs,
+      enabled, autoRestart, restartOnDown, restartAfterMs, checkIntervalMs,
       backoffBaseMs, backoffMaxMs, healthFailsBeforeReconnect,
       probe, reconnect, onRestart, now, setTimer, clearTimer,
     });
@@ -72,7 +105,11 @@ export class RecoveryManager {
   markDown(reason = 'connection lost') {
     if (this.downSince === null) {
       this.downSince = this.now();
-      this.log(`recovery: connection down (${reason}) — retrying up to ${fmtDuration(this.restartAfterMs)} before restart`);
+      if (this.restartOnDown && this.autoRestart) {
+        this.log(`watchdog: external ngrok connection down (${reason}), confirming before server restart`);
+      } else {
+        this.log(`recovery: connection down (${reason}), retrying up to ${fmtDuration(this.restartAfterMs)} before restart`);
+      }
     }
     this.lastFailureReason = reason;
   }
@@ -88,8 +125,13 @@ export class RecoveryManager {
       if (ok) { this.markHealthy(); this._schedule(this.checkIntervalMs); return; }
 
       this.consecutiveFails += 1;
-      this.markDown(this.lastFailureReason || 'health probe failed');
+      this.markDown(this.lastFailureReason || 'external ngrok health probe failed');
       const downForMs = this.now() - this.downSince;
+
+      if (this.autoRestart && this.restartOnDown && this.consecutiveFails >= this.healthFailsBeforeReconnect) {
+        await this.triggerRestart(`external ngrok check failed ${this.consecutiveFails}x (${this.lastFailureReason})`);
+        return;
+      }
 
       if (this.autoRestart && downForMs >= this.restartAfterMs) {
         await this.triggerRestart(`down for ${fmtDuration(downForMs)} (${this.lastFailureReason})`);
@@ -104,7 +146,7 @@ export class RecoveryManager {
         catch (e) { this.lastFailureReason = e?.message || 'reconnect error'; }
 
         if (res === 'up') { this.markHealthy(); this._schedule(this.checkIntervalMs); return; }
-        if (res === 'fatal') { this.log('recovery: fatal config error — stopping loop'); this.stop(); return; }
+        if (res === 'fatal') { this.log('recovery: fatal config error, stopping loop'); this.stop(); return; }
         if (this.autoRestart && this.downSince !== null && this.now() - this.downSince >= this.restartAfterMs) {
           await this.triggerRestart(`still down after reconnect #${this.reconnectAttempts}`);
           return;
@@ -113,7 +155,7 @@ export class RecoveryManager {
         this._schedule(delay);
         return;
       }
-      this._schedule(Math.min(this.checkIntervalMs, this.backoffBaseMs));
+      this._schedule(Math.min(this.checkIntervalMs, 5000, this.backoffBaseMs));
     } finally {
       this.checking = false;
     }
@@ -124,9 +166,9 @@ export class RecoveryManager {
     this.restarting = true;
     this.stop();
     this.restartCount += 1;
-    this.log(`recovery: auto-restarting server (#${this.restartCount}) — ${reason}`);
+    this.log(`recovery: auto-restarting server (#${this.restartCount}) - ${reason}`);
     if (this.onRestart) { await this.onRestart(reason, this.restartCount); return; }
-    spawnSelfRestart(this.restartCount);
+    await spawnSelfRestart(this.restartCount);
   }
 
   status() {
@@ -134,9 +176,11 @@ export class RecoveryManager {
     return {
       enabled: this.enabled,
       autoRestart: this.autoRestart,
+      restartOnDown: this.restartOnDown,
       healthy: this.downSince === null,
       downFor: downForMs ? fmtDuration(downForMs) : '0s',
       restartAfter: fmtDuration(this.restartAfterMs),
+      consecutiveFails: this.consecutiveFails,
       reconnectAttempts: this.reconnectAttempts,
       restartCount: this.restartCount,
       lastOkAt: new Date(this.lastOkAt).toISOString(),
@@ -145,8 +189,9 @@ export class RecoveryManager {
   }
 }
 
-export function spawnSelfRestart(restartCount = 1, { cleanup } = {}) {
-  try { cleanup?.(); } catch { /* ignore */ }
+export async function spawnSelfRestart(restartCount = 1, { cleanup, spawnDelayMs = 350 } = {}) {
+  try { await cleanup?.(); } catch { /* ignore */ }
+  await new Promise((resolve) => setTimeout(resolve, spawnDelayMs));
   const child = spawn(process.execPath, process.argv.slice(1), {
     cwd: process.cwd(),
     env: { ...process.env, WA_RECOVERY_RESTART_COUNT: String(restartCount) },

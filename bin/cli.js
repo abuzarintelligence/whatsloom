@@ -8,7 +8,8 @@ import { buildConfig } from '../src/config.js';
 import { createServer } from '../src/server.js';
 import { log, sleep } from '../src/util.js';
 import { copyToClipboard } from '../src/clipboard.js';
-import { RecoveryManager, spawnSelfRestart } from '../src/recovery.js';
+import { RecoveryManager, probeExternalNgrok, spawnSelfRestart } from '../src/recovery.js';
+import { ensureFirstRunStarPrompt } from '../src/first_run.js';
 import readline from 'node:readline';
 
 const argv = process.argv.slice(2);
@@ -57,15 +58,18 @@ const killOtherNgrok = () => (process.platform === 'win32' ? spawnSync('taskkill
 /** The live tunnel: { child, base } while up, null while down. */
 let tunnel = null;
 let connecting = false;
+let httpServer = null;
 
 const recovery = new RecoveryManager({
   enabled: cfg.recovery?.enabled ?? true,
   autoRestart: cfg.recovery?.autoRestart ?? true,
+  restartOnDown: cfg.recovery?.restartOnNgrokDown ?? true,
+  healthFailsBeforeReconnect: cfg.recovery?.healthFailsBeforeRestart ?? 2,
   restartAfterMs: (cfg.recovery?.restartAfterMinutes || 5) * 60 * 1000,
   checkIntervalMs: (cfg.recovery?.checkIntervalSec || cfg.ngrokHealthSec || 20) * 1000,
   probe: async () => {
     if (!tunnel) return false;
-    return probeTunnel(tunnel.base);
+    return probeExternalNgrok(tunnel.base);
   },
   reconnect: async () => {
     if (tunnel) {
@@ -76,10 +80,22 @@ const recovery = new RecoveryManager({
     }
     return keepNgrokUp();
   },
-  onRestart: (_reason, count) => {
-    spawnSelfRestart(count, {
-      cleanup: () => {
+  onRestart: async (_reason, count) => {
+    await spawnSelfRestart(count, {
+      cleanup: async () => {
         try { tunnel?.child.kill(); } catch { /* */ }
+        tunnel = null;
+        srv.setBase('');
+        if (httpServer) {
+          try {
+            httpServer.closeAllConnections?.();
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 1000);
+              httpServer.close(() => { clearTimeout(t); resolve(); });
+            });
+          } catch { /* */ }
+          httpServer = null;
+        }
         srv.cleanup();
       },
     });
@@ -136,17 +152,6 @@ async function startNgrok() {
   return 'retry';
 }
 
-/** Health probe through the public URL: a dead network or a dropped tunnel shows up here even while the ngrok process is still alive. */
-async function probeTunnel(base) {
-  try {
-    const res = await fetch(`${base}/health`, { headers: { 'ngrok-skip-browser-warning': '1' }, signal: AbortSignal.timeout(10000) });
-    if (res.headers.get('ngrok-error-code') === 'ERR_NGROK_3200') { await res.body?.cancel(); return false; }
-    if (!res.ok) { await res.body?.cancel(); return false; }
-    const data = await res.json().catch(() => null);
-    return Boolean(data && data.ok === true);
-  } catch { return false; }
-}
-
 function onTunnelLost(reason) {
   if (!tunnel) return;
   log(`ngrok tunnel lost (${reason}) — scheduling recovery`);
@@ -176,8 +181,10 @@ if (argv.includes('--install-ngrok')) { // used by `npm install` (postinstall) a
   process.exit(0);
 }
 
+await ensureFirstRunStarPrompt({ argv });
+
 if (cfg.http) {
-  await srv.serveHttp({ port: cfg.httpPort, host: cfg.httpHost });
+  httpServer = await srv.serveHttp({ port: cfg.httpPort, host: cfg.httpHost });
   log(`Local MCP URL: http://${cfg.httpHost}:${cfg.httpPort}/mcp/${cfg.authToken}`);
   if (cfg.ngrok) {
     const res = await keepNgrokUp();
